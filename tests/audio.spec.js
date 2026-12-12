@@ -67,8 +67,9 @@ test("switching songs mid-play relaunches with a count-in; tempo nudges don't", 
   expect(await page.evaluate(() => phase)).toBe("run");
 });
 
-// NEXT snaps the next song's count to the beat nearest the tap. These call
-// nextSongAndGo(tp) with a tap time placed exactly against the scheduled grid.
+// NEXT starts the count on the next beat after the tap, or on the beat just gone if the tap
+// came within its first quarter. These call nextSongAndGo(tp) with a tap time placed exactly
+// against the scheduled grid.
 const T126 = 60 / 126;
 async function playSong1(page, setup = () => {}) {
   await page.evaluate(setup);
@@ -90,19 +91,21 @@ const tapWhen = (page, cond, when) => page.evaluate(async ([cond, when]) => {
 }, [cond, when]);
 const near = (list, t) => list.filter((c) => Math.abs(c.t - t) < 0.002);
 
-// After the count's "1" at `one`: tempo eases from 126 to 80 and lands exactly on 80.
+// "Settle early": count gaps 1-2, 2-3, 3-4, 4-1 of a 4/4 count, in seconds. The tempo moves
+// by ratio, 5/9 of the way on the first gap, 8/9 on the second, and is there from "3".
+const settleGaps = (from, to) => [5 / 9, 8 / 9, 1, 1].map((f) => 60 / (from * Math.pow(to / from, f)));
+
+// After the count's "1" at `one`: settles from 126 to 80, then the song at 80.
 function expectRamp(list, one) {
   const i1 = list.findIndex((c) => Math.abs(c.t - one) < 0.002);
-  const g = gaps(list), ramp = g.slice(i1, i1 + 4);
+  const g = gaps(list), want = settleGaps(126, 80);
   for (const x of g.slice(0, i1)) expect(x).toBeCloseTo(T126, 3);   // old song steady to the very beat
-  expect(ramp[0]).toBeGreaterThan(T126);
-  for (let i = 1; i < 4; i++) expect(ramp[i]).toBeGreaterThan(ramp[i - 1]);
-  expect(ramp[3]).toBeCloseTo(60 / 80, 3);                           // "four" to "one" is the new tempo
+  g.slice(i1, i1 + 4).forEach((x, i) => expect(x).toBeCloseTo(want[i], 3));
   for (const x of g.slice(i1 + 4, i1 + 7)) expect(x).toBeCloseTo(60 / 80, 3);
   expect(list[i1 + 4].kind).toBe(2);                                 // the song starts on an accented 1
 }
 
-test("NEXT tapped just before a beat: that beat is the count's 1, with no waiting for the bar", async ({ page }) => {
+test("NEXT tapped well before a beat: that beat is the count's 1, with no waiting for the bar", async ({ page }) => {
   await playSong1(page);
   const before = await page.evaluate(() => pulseLog.at(-1));
   // tap 60 ms before the next beat, which isn't scheduled yet: the old song plays on to it
@@ -131,24 +134,55 @@ test("NEXT tapped just before a beat that's already scheduled: the old click the
   expect(voice.slice(0, 4).map((v) => v.n)).toEqual([1, 2, 3, 4]);
 });
 
-test("NEXT tapped just after a beat: that beat was the 1, the count carries on from 2", async ({ page }) => {
-  await playSong1(page, () => { state.set.songs[0].subdiv = 2; });
-  await page.evaluate(() => { state.subdiv = 2; });
-  const b = await tapWhen(page, "b < now - 0.03 && b > now - 0.2", "b + 0.08");
-  await page.waitForTimeout(3500);
-  const list = await clicks(page), voice = await spoken(page);
-  expect(voice.slice(0, 3).map((v) => v.n)).toEqual([2, 3, 4]);    // no late "1"
-  expect(near(list, b)).toHaveLength(1);                             // the old beat, played as it was
-  const after = list.filter((c) => c.t > b + 0.002);
-  expect(after[0].t).toBeCloseTo(voice[0].t, 3);                     // next click is the "2": old eighth taken back
-  const g = [after[0].t - b, ...gaps(after.slice(0, 4))];           // 1-2, 2-3, 3-4, 4-song
-  expect(g[0]).toBeGreaterThan(T126);
-  for (let i = 1; i < 4; i++) expect(g[i]).toBeGreaterThan(g[i - 1]);
-  expect(g[3]).toBeCloseTo(60 / 80, 3);
-  expect(after[3].kind).toBe(2);
+for (const [pct, wasOne] of [[17, true], [22, true], [30, false], [45, false]]) {
+  test(`NEXT tapped ${pct}% of a beat after one: ${wasOne ? "that beat was the 1, the count carries on from 2" : "the next beat is the 1"}`, async ({ page }) => {
+    await playSong1(page, () => { state.set.songs[0].subdiv = 2; });
+    await page.evaluate(() => { state.subdiv = 2; });
+    const b = await tapWhen(page, "b < now - 0.03 && b > now - 0.2", `b + ${pct / 100} * ${T126}`);
+    await page.waitForTimeout(3500);
+    const list = await clicks(page), voice = await spoken(page);
+    const one = wasOne ? b : b + T126;
+    expect(voice.slice(0, 4).map((v) => v.n)).toEqual(wasOne ? [2, 3, 4] : [1, 2, 3, 4]);   // no late "1"
+    if (!wasOne) expect(voice[0].t).toBeCloseTo(one, 3);
+    expect(near(list, one)).toHaveLength(1);
+    const after = list.filter((c) => c.t > one + 0.002);
+    expect(after[0].t).toBeCloseTo(voice[wasOne ? 0 : 1].t, 3);      // next click is the "2" (old eighth taken back)
+    const g = [after[0].t - one, ...gaps(after.slice(0, 4))];       // 1-2, 2-3, 3-4, 4-song
+    settleGaps(126, 80).forEach((x, i) => expect(g[i]).toBeCloseTo(x, 3));
+    expect(after[3].kind).toBe(2);
+  });
+}
+
+test("speeding up settles early too: 80 to 136", async ({ page }) => {
+  await page.evaluate(() => { setBpm(80); });
+  await playSong1(page, () => {});
+  await page.evaluate(() => { state.set.songs[1].bpm = 136; });
+  const b = await tapWhen(page, "b === pulseLog.at(-1)", "b + 0.5 * (60 / 80)");
+  await page.waitForTimeout(3000);
+  const list = await clicks(page), one = b + 60 / 80;
+  const i1 = list.findIndex((c) => Math.abs(c.t - one) < 0.002);
+  const g = gaps(list);
+  settleGaps(80, 136).forEach((x, i) => expect(g[i1 + i]).toBeCloseTo(x, 3));
 });
 
-test("NEXT twice before the snapped beat: glides straight to the song after", async ({ page }) => {
+test("6/8 in 2: the glide settles over the first dotted beat, so 2 to 1 is at the new tempo", async ({ page }) => {
+  await page.evaluate(() => { setBpm(90); });
+  await playSong1(page, () => {});
+  await page.evaluate(() => { Object.assign(state.set.songs[1], { bpm: 60, meter: "6/8 in 2" }); });
+  const b = await tapWhen(page, "b === pulseLog.at(-1)", "b + 0.5 * (60 / 90)");
+  await page.waitForTimeout(3500);
+  const list = await clicks(page), voice = await spoken(page), one = b + 60 / 90;
+  expect(voice.slice(0, 2).map((v) => v.n)).toEqual([1, 2]);
+  expect(voice[0].t).toBeCloseTo(one, 3);
+  const i1 = list.findIndex((c) => Math.abs(c.t - one) < 0.002), g = gaps(list);
+  [5 / 9, 8 / 9, 1].forEach((f, i) =>                                // eighths under "1": settling
+    expect(g[i1 + i]).toBeCloseTo(60 / (90 * Math.pow(60 / 90, f)) / 3, 3));
+  const i2 = list.findIndex((c) => Math.abs(c.t - voice[1].t) < 0.002);
+  expect(list[i2 + 3].t - list[i2].t).toBeCloseTo(1, 3);             // "2" to the song's 1: a dotted beat at 60
+  expect(list[i2 + 3].kind).toBe(2);
+});
+
+test("NEXT twice before the count's 1: glides straight to the song after", async ({ page }) => {
   await playSong1(page);
   const b = await tapWhen(page, "b === pulseLog.at(-1)", "b + " + T126 + " - 0.06");
   await page.evaluate(() => nextSongAndGo());                        // Build My Life, 69
@@ -161,21 +195,24 @@ test("NEXT twice before the snapped beat: glides straight to the song after", as
   expect(list[i4 + 1].t - list[i4].t).toBeCloseTo(60 / 69, 3);
 });
 
-test("NEXT during a glide's count re-snaps from the count's current tempo, without a cut", async ({ page }) => {
+test("NEXT during a glide's count re-glides from the tempo last heard, without a cut", async ({ page }) => {
   await playSong1(page);
   await page.evaluate(() => nextSongAndGo());
   await page.waitForTimeout(700);                                    // inside the count
   expect(await page.evaluate(() => phase)).toBe("count");
-  await page.evaluate(() => { window.__bus = bus; nextSongAndGo(); });
+  await tapWhen(page, "phase === 'count' && b === pulseLog.at(-1) && sub === 0", "b + 0.5 * (nextT - b)");
   await page.waitForTimeout(6500);
   expect(await page.evaluate(() => [state.songIx, __bus === bus, phase, held])).toEqual([2, true, "run", null]);
-  const list = await clicks(page), g = gaps(list);
-  for (const x of g) { expect(x).toBeGreaterThan(T126 - 0.002); expect(x).toBeLessThan(60 / 69 + 0.002); }   // no jumps
-  for (let i = 1; i < g.length; i++) expect(g[i] / g[i - 1]).toBeLessThan(1.3);    // eases (a lurch was 1.42), never jumps
+  const list = await clicks(page), g = gaps(list), voice = await spoken(page);
+  for (const x of g) { expect(x).toBeGreaterThan(T126 - 0.002); expect(x).toBeLessThan(60 / 69 + 0.002); }   // no overshoot
+  const one = voice.filter((v) => v.n === 1).at(-1).t;               // the new count's "1"
+  const i = list.findIndex((c) => Math.abs(c.t - one) < 0.002);
+  const heard = 60 / (list[i].t - list[i - 1].t);                     // the gap into it
+  expect(60 / (list[i + 1].t - list[i].t)).toBeCloseTo(heard * Math.pow(69 / heard, 5 / 9), 1);   // settles from there
   for (const x of g.slice(-3)) expect(x).toBeCloseTo(60 / 69, 3);
 });
 
-test("NEXT with the next song's count-in off: it starts on the snapped beat at its own tempo", async ({ page }) => {
+test("NEXT with the next song's count-in off: it starts on the beat after the tap at its own tempo", async ({ page }) => {
   await playSong1(page, () => { state.set.songs[1].countIn = 0; });
   const b = await tapWhen(page, "b === pulseLog.at(-1)", "b + " + T126 + " - 0.06");
   await page.waitForTimeout(2000);
