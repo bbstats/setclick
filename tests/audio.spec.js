@@ -182,6 +182,50 @@ test("6/8 in 2: the glide settles over the first dotted beat, so 2 to 1 is at th
   expect(list[i2 + 3].kind).toBe(2);
 });
 
+// Coming from 6/8 in 2, the beat that matters is the dotted quarter: the 25% grace is a
+// quarter of one, and the count's "1" never lands on an eighth in the middle of it.
+for (const [pct, wasOne] of [[20, true], [40, false]]) {
+  test(`from 6/8 in 2, NEXT ${pct}% of a dotted beat late: ${wasOne ? "that dotted beat was the 1" : "the 1 waits for the next dotted beat"}`, async ({ page }) => {
+    await page.evaluate(() => {
+      Object.assign(state.set.songs[0], { meter: "6/8 in 2", bpm: 60, countIn: 0 });
+      Object.assign(state.set.songs[1], { meter: "4/4", bpm: 120, countIn: 1 });
+      loadSong(0, { instant: true });
+    });
+    await spyClicks(page);
+    await spySpeech(page);
+    await page.click("#playBtn");
+    await page.waitForTimeout(1500);
+    const b = await tapWhen(page, "b < now - 0.02 && b > now - 0.3", `b + ${pct / 100}`);   // dotted beat: 1 s
+    await page.waitForTimeout(4500);
+    const list = await clicks(page), voice = await spoken(page), one = wasOne ? b : b + 1;
+    expect(voice.slice(0, 4).map((v) => v.n)).toEqual(wasOne ? [2, 3, 4] : [1, 2, 3, 4]);
+    if (!wasOne) {
+      expect(voice[0].t).toBeCloseTo(one, 3);
+      expect(list.filter((c) => c.t > b + 0.002 && c.t < one - 0.002).map((c) => +(c.t - b).toFixed(3)))
+        .toEqual([0.333, 0.667]);                                    // its eighths play on up to the 1
+    }
+    const after = list.filter((c) => c.t > one + 0.002);
+    const g = [after[0].t - one, ...gaps(after.slice(0, 4))];       // 1-2, 2-3, 3-4, 4-song
+    settleGaps(60, 120).forEach((x, i) => expect(g[i]).toBeCloseTo(x, 3));   // dotted 60 -> quarter 120
+    expect(after[3].kind).toBe(2);
+  });
+}
+
+test("into plain 6/8: the count says 1 to 6 on the eighths and reaches the new tempo by 5", async ({ page }) => {
+  await page.evaluate(() => { setBpm(120); });
+  await playSong1(page, () => {});
+  await page.evaluate(() => { Object.assign(state.set.songs[1], { bpm: 150, meter: "6/8" }); });
+  const b = await tapWhen(page, "b === pulseLog.at(-1)", "b + 0.5 * (60 / 120)");
+  await page.waitForTimeout(4000);
+  const list = await clicks(page), voice = await spoken(page), one = b + 0.5;
+  expect(voice.slice(0, 6).map((v) => v.n)).toEqual([1, 2, 3, 4, 5, 6]);
+  expect(voice[0].t).toBeCloseTo(one, 3);
+  const i1 = list.findIndex((c) => Math.abs(c.t - one) < 0.002), g = gaps(list);
+  [1, 2, 3, 4, 5, 6].map((k) => 1 - Math.pow(1 - Math.min(1, k / 5), 2))   // settles over 5 gaps
+    .forEach((f, i) => expect(g[i1 + i]).toBeCloseTo(60 / (120 * Math.pow(150 / 120, f)), 3));
+  expect(list[i1 + 6].kind).toBe(2);                                 // the song's 1
+});
+
 test("NEXT twice before the count's 1: glides straight to the song after", async ({ page }) => {
   await playSong1(page);
   const b = await tapWhen(page, "b === pulseLog.at(-1)", "b + " + T126 + " - 0.06");
