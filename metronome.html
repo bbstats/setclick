@@ -670,6 +670,11 @@ const store = {
 let ctx = null, master = null, sides = null, bus = null, clickBus = null, voiceBus = null, silentEl = null;
 let timer = null, nextT = 0, beat = 0, sub = 0;
 let phase = "run", countPos = 0, countTotal = 0;
+// NEXT while playing: the old song keeps sounding (from `held`, a copy of its settings)
+// to its next bar line; there the new song's count-in starts on the same grid and
+// `glide` bends the tempo from the old BPM to the new one across the first count bar.
+let held = null, glide = null;
+const P = () => held || state;                // the song the scheduler is playing right now
 const AHEAD = 0.14, TICK_MS = 25;
 const visQ = [];
 
@@ -776,7 +781,8 @@ function osc(type, freq, t, dur, dest) {
 // kind: 2 accent, 1 weak beat, 0 subdivision.
 // Volume carries the accent; pitch only changes when "Accent pitch" is on.
 function clickAt(t, kind) {
-  const level = kind === 2 ? 1 : kind === 1 ? state.weak : state.weak * 0.56;   // subdivisions ~ -5 dB
+  const weak = P().weak;
+  const level = kind === 2 ? 1 : kind === 1 ? weak : weak * 0.56;   // subdivisions ~ -5 dB
   const r = state.accentPitch ? [0.8, 1, 1.33][kind] : 1;
   const out = ctx.createGain(); out.connect(clickBus);
   switch (state.sound) {
@@ -843,9 +849,30 @@ function clickAt(t, kind) {
 }
 
 const inPulses = (b) => " in " + b / 3;       // meter suffix: "6/8 in 2" = BPM counts dotted quarters
-function isCompound() { return state.denom === 8 && state.beats % 3 === 0; }
-function beatDur() {                           // seconds per lamp (eighth note in x/8)
-  return 60 / state.bpm / (state.dotted && isCompound() ? 3 : 1);
+function isCompound(p = state) { return p.denom === 8 && p.beats % 3 === 0; }
+function beatDur(p = P()) {                    // seconds per lamp (eighth note in x/8)
+  return 60 / p.bpm / (p.dotted && isCompound(p) ? 3 : 1);
+}
+const ease = (f) => f * f * (3 - 2 * f);       // smoothstep: leaves the old tempo and lands on the new gently
+// Seconds from this lamp to the next. During a glide the count's tempo moves from the
+// old song's BPM to the new one's, reaching it on the last gap of the first count bar,
+// so "four" to the song's "one" is already the new tempo (and a 2-bar count's second bar is steady).
+function lampDur() {
+  const d = beatDur();
+  if (!glide || phase !== "count") return d;
+  const f = ease(Math.min(1, (countPos + 1) / state.beats));
+  return d * state.bpm / (glide.from + (state.bpm - glide.from) * f);
+}
+
+// The old song has reached its bar line: hand over to the new song's count-in without a gap.
+function landGlide() {
+  const from = held.bpm;
+  held = null;
+  beat = 0; sub = 0;
+  countTotal = state.countIn * state.beats;
+  countPos = 0;
+  phase = countTotal > 0 ? "count" : "run";   // no count-in: the song itself starts on the bar line
+  glide = phase === "count" && from !== state.bpm ? { from } : null;
 }
 
 function countStep() {                        // bar-1 pulse spacing for 2-bar counts
@@ -861,24 +888,26 @@ function scheduler() {
   // The count-in plays the song's own click (accents, mutes, subdivisions) with the count
   // spoken over it, so the band hears the feel it's about to play even where the count skips beats.
   while (nextT < ctx.currentTime + AHEAD) {
+    if (held && beat === 0 && sub === 0) landGlide();
+    const p = P();
     if (sub === 0) {
-      const acc = state.accents[beat] ?? 1;
+      const acc = p.accents[beat] ?? 1;
       if (acc > 0) clickAt(nextT, acc);
       if (phase === "count") {
         const sparse = state.countIn === 2 && countPos < state.beats;   // "1... 2... 1 2 3 4"
         const step = (state.dotted && isCompound()) || sparse ? countStep() : 1;   // dotted: count the pulses
         const n = Math.floor(beat / step) + 1;                            // shown until the next count
-        if (beat % step === 0) speakAt(nextT, n, beat === 0, beatDur() * step);
+        if (beat % step === 0) speakAt(nextT, n, beat === 0, lampDur() * step);
         queueLamp({ t: nextT, b: beat, count: n });
       } else queueLamp({ t: nextT, b: beat });
-    } else if (state.subdiv > 1) {
+    } else if (p.subdiv > 1) {
       clickAt(nextT, 0);
     }
-    nextT += beatDur() / state.subdiv;
+    nextT += lampDur() / p.subdiv;
     sub++;
-    if (sub >= state.subdiv) {
-      sub = 0; beat = (beat + 1) % state.beats;
-      if (phase === "count" && ++countPos >= countTotal) { phase = "run"; beat = 0; }   // the song starts on 1
+    if (sub >= p.subdiv) {
+      sub = 0; beat = (beat + 1) % p.beats;
+      if (phase === "count" && ++countPos >= countTotal) { phase = "run"; beat = 0; glide = null; }   // the song starts on 1
     }
   }
 }
@@ -938,6 +967,7 @@ function newBus() {
 }
 
 function resetTake(lead) {                    // start from the top: count-in if the song has one
+  held = null; glide = null;
   beat = 0; sub = 0; visQ.length = 0;
   countTotal = state.countIn * state.beats;
   countPos = 0;
@@ -980,7 +1010,7 @@ async function start() {
 function stop() {
   if (timer) clearInterval(timer);
   cancelAnimationFrame(drawRaf);
-  timer = null; state.playing = false; visQ.length = 0; phase = "run";
+  timer = null; state.playing = false; visQ.length = 0; phase = "run"; held = null; glide = null;
   if (ctx) newBus();                          // cut clicks already queued, so STOP is instant
   try { silentEl && silentEl.pause(); } catch (e) {}
   clearLamps();
@@ -1104,7 +1134,7 @@ function applyMeter(m) {
   state.dotted = p.inPulses && isCompound();
   state.accents = Array.from({ length: p.beats }, (_, i) =>
     i === 0 || (isCompound() && i % 3 === 0) ? 2 : 1);
-  beat = 0; sub = 0;
+  if (!held) { beat = 0; sub = 0; }              // the old song is still playing to its bar line
   buildLamps(); syncSigSelect();
   return true;
 }
@@ -1670,14 +1700,14 @@ function loadSong(ix, opts = {}) {
   if (Array.isArray(s.accents) && s.accents.length === state.beats) {
     state.accents = s.accents.slice(); buildLamps();
   }
-  state.subdiv = s.subdiv ?? 1; sub = 0;
+  state.subdiv = s.subdiv ?? 1; if (!held) sub = 0;
   $("#subSel").value = String(state.subdiv); updateSubChip();
   state.countIn = s.countIn ?? 1;
   state.weak = s.weak ?? 1; updateWeakChip();
   updateCountChip();
   if (s.bpm) setBpm(s.bpm);
   else if (!opts.silent) toast("No BPM saved for this song — tap it in or nudge the slider");
-  if (state.playing && changed) relaunch();
+  if (state.playing && changed && !opts.glide) relaunch();
   updateCarouselActive();
   updateNextBtn();
   if (!opts.fromScroll) scrollToCard(ix, !opts.instant);
@@ -1811,7 +1841,12 @@ function updateNextBtn() {
 async function nextSongAndGo() {
   const ix = state.songIx + 1;
   if (!state.set || !state.set.songs[ix]) { toast("End of set"); return; }
-  loadSong(ix);                              // relaunches with the song's count-in if playing
+  // Playing a song (not its count-in): glide into the next one on the beat. Otherwise
+  // (stopped, or mid-count) start it fresh with its count-in.
+  const glideIn = state.playing && phase === "run";
+  if (glideIn && !held) held = { bpm: state.bpm, beats: state.beats, denom: state.denom, dotted: state.dotted,
+    subdiv: state.subdiv, accents: state.accents.slice(), weak: state.weak };
+  loadSong(ix, { glide: glideIn });          // a second NEXT before the bar line just retargets
   if (!state.playing) await start();
 }
 
@@ -2007,7 +2042,7 @@ function wire() {
     updateActiveCardBpm();                   // card showed the old meter
   });
   $("#subSel").addEventListener("change", (e) => {
-    state.subdiv = +e.target.value; sub = 0; updateSubChip();
+    state.subdiv = +e.target.value; if (!held) sub = 0; updateSubChip();
     saveSongProp({ subdiv: state.subdiv });
   });
   $("#weakChip").addEventListener("click", () => {
