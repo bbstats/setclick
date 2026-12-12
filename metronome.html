@@ -670,13 +670,26 @@ const store = {
 let ctx = null, master = null, sides = null, bus = null, clickBus = null, voiceBus = null, silentEl = null;
 let timer = null, nextT = 0, beat = 0, sub = 0;
 let phase = "run", countPos = 0, countTotal = 0;
-// NEXT while playing: the old song keeps sounding (from `held`, a copy of its settings)
-// to its next bar line; there the new song's count-in starts on the same grid and
-// `glide` bends the tempo from the old BPM to the new one across the first count bar.
+// NEXT while playing snaps the new song's count-in to the beat nearest the tap.
+// Already scheduled (or just gone): the count's "1" goes there, and if it has already
+// sounded the count carries on from "2". Not yet scheduled: the old song keeps sounding
+// from `held` (a copy of its settings) until that beat. `glide` then bends the count's
+// tempo from the old BPM to the new one across the first count bar.
 let held = null, glide = null;
 const P = () => held || state;                // the song the scheduler is playing right now
+let skipUntil = 0;                            // events before this are counted but not sounded
 const AHEAD = 0.14, TICK_MS = 25;
 const visQ = [];
+const sched = [];                             // {t, node}: scheduled sounds, so a snap can take back the old ones
+const pulseLog = [];                          // times of recently scheduled beats (the grid a tap snaps to)
+function track(t, node) { sched.push({ t, node }); }
+function cancelFrom(t) {                      // silence everything scheduled at or after t (not yet started)
+  for (let i = sched.length - 1; i >= 0; i--) {
+    if (sched[i].t >= t - 0.001) { sched[i].node.disconnect(); sched.splice(i, 1); }
+  }
+  for (let i = visQ.length - 1; i >= 0; i--) if (visQ[i].t >= t - 0.001) visQ.splice(i, 1);
+  for (let i = pulseLog.length - 1; i >= 0; i--) if (pulseLog[i] >= t - 0.001) pulseLog.splice(i, 1);
+}
 
 /* spoken count voice (embedded, decoded once) */
 const voiceBufs = {};
@@ -714,7 +727,7 @@ function speakAt(t, n, accented, gap) {
     g.gain.setValueAtTime(vol, st + Math.max(0.02, dur - 0.03));
     g.gain.linearRampToValueAtTime(0.0001, st + dur);
   }
-  src.connect(g); g.connect(voiceBus);
+  src.connect(g); g.connect(voiceBus); track(t, g);
   src.start(st); src.stop(st + dur + 0.01);
 }
 
@@ -784,7 +797,8 @@ function clickAt(t, kind) {
   const weak = P().weak;
   const level = kind === 2 ? 1 : kind === 1 ? weak : weak * 0.56;   // subdivisions ~ -5 dB
   const r = state.accentPitch ? [0.8, 1, 1.33][kind] : 1;
-  const out = ctx.createGain(); out.connect(clickBus);
+  const out = ctx.createGain();
+  const gate = ctx.createGain(); out.connect(gate); gate.connect(clickBus); track(t, gate);
   switch (state.sound) {
     case "stick": {
       const buf = stickBufs.n && (state.accentPitch ? stickBufs["sna"[kind]] || stickBufs.n : stickBufs.n);
@@ -857,50 +871,97 @@ const ease = (f) => f * f * (3 - 2 * f);       // smoothstep: leaves the old tem
 // Seconds from this lamp to the next. During a glide the count's tempo moves from the
 // old song's BPM to the new one's, reaching it on the last gap of the first count bar,
 // so "four" to the song's "one" is already the new tempo (and a 2-bar count's second bar is steady).
-function lampDur() {
-  const d = beatDur();
-  if (!glide || phase !== "count") return d;
-  const f = ease(Math.min(1, (countPos + 1) / state.beats));
-  return d * state.bpm / (glide.from + (state.bpm - glide.from) * f);
+function curBpm() {                           // tempo right now, mid-glide included (in BPM of the song's pulse)
+  const p = P();
+  if (!glide || phase !== "count") return p.bpm;
+  return glide.from + (p.bpm - glide.from) * ease(Math.min(1, (countPos + 1) / p.beats));
 }
+function lampDur() { return beatDur() * P().bpm / curBpm(); }
+const pulseLamps = (p) => p.dotted && isCompound(p) ? 3 : 1;   // lamps per counted beat
 
-// The old song has reached its bar line: hand over to the new song's count-in without a gap.
-function landGlide() {
-  const from = held.bpm;
+// Hand over to the new song's count-in at `at` (a beat of the old grid), with no gap.
+function landGlide(at) {
+  if (at !== undefined) nextT = at;
+  // Glide from the tempo heard last: the gap from the beat before into this one
+  // (mid-glide, the scheduler's own position is already further along the ramp).
+  let prev;
+  for (const t of pulseLog) if (t < nextT - 0.001) prev = t;
+  const from = prev !== undefined && nextT - prev > 0.05 ? 60 / (nextT - prev) : curBpm();
   held = null;
   beat = 0; sub = 0;
   countTotal = state.countIn * state.beats;
   countPos = 0;
-  phase = countTotal > 0 ? "count" : "run";   // no count-in: the song itself starts on the bar line
-  glide = phase === "count" && from !== state.bpm ? { from } : null;
+  phase = countTotal > 0 ? "count" : "run";   // no count-in: the song itself starts on that beat
+  glide = phase === "count" && Math.abs(from - state.bpm) > 0.01 ? { from } : null;
 }
 
-function countStep() {                        // bar-1 pulse spacing for 2-bar counts
-  if (isCompound()) return 3;                                // 6/8, 9/8, 12/8: dotted pulses
-  if (state.beats % 2 === 0) return 2;                       // 4/4, 2/4, 6/4: half-bar pulses
+function countStep(p = state) {               // bar-1 pulse spacing for 2-bar counts
+  if (isCompound(p)) return 3;                               // 6/8, 9/8, 12/8: dotted pulses
+  if (p.beats % 2 === 0) return 2;                           // 4/4, 2/4, 6/4: half-bar pulses
   return 1;                                                  // odd meters: count every beat
 }
 
+// The tap's moment on the audio clock, as heard: corrects for the speaker's output
+// delay and for how long the touch took to reach us.
+function tapTime(e) {
+  const now = ctx.currentTime, ts = e ? e.timeStamp : performance.now();
+  let t = null;
+  try {
+    const o = ctx.getOutputTimestamp && ctx.getOutputTimestamp();
+    if (o && o.contextTime > 0 && o.performanceTime > 0) t = o.contextTime + (ts - o.performanceTime) / 1000;
+  } catch (err) {}
+  if (t === null || !isFinite(t)) {
+    t = now - (ctx.outputLatency || ctx.baseLatency || 0) - (performance.now() - ts) / 1000;
+  }
+  return Math.abs(t - now) < 1 ? t : now;     // a bogus clock mapping must never send the count astray
+}
+
+// Snap the next song's count to the beat nearest `tp` (see `held` above).
+function snapGlide(ix, tp) {
+  const pending = !!held;
+  if (!held) held = { bpm: state.bpm, beats: state.beats, denom: state.denom, dotted: state.dotted,
+    subdiv: state.subdiv, accents: state.accents.slice(), weak: state.weak, countIn: state.countIn };
+  loadSong(ix, { glide: true });
+  if (pending) return;                         // a second NEXT before that beat just retargets
+  const last = pulseLog[pulseLog.length - 1];
+  const est = last === undefined ? nextT : last + lampDur() * pulseLamps(held);   // next beat, not yet scheduled
+  let best = est;
+  for (const t of pulseLog) if (Math.abs(t - tp) < Math.abs(best - tp)) best = t;
+  if (best === est) { held.landNext = true; return; }   // the old song plays on to it
+  const cut = Math.max(best, ctx.currentTime + 0.01);   // what has started can't be taken back
+  cancelFrom(cut);
+  for (let i = pulseLog.length - 1; i >= 0; i--) if (pulseLog[i] >= best - 0.001) pulseLog.splice(i, 1);
+  for (let i = visQ.length - 1; i >= 0; i--) if (visQ[i].t >= best - 0.001) visQ.splice(i, 1);
+  skipUntil = cut;                             // a beat already gone was the "1": carry on from "2"
+  landGlide(best);
+  scheduler();
+}
+
 function scheduler() {
-  if (nextT < ctx.currentTime - 0.05) {      // resumed after an audio interruption:
-    nextT = ctx.currentTime + 0.06;          // re-anchor instead of bursting to catch up
+  // Resumed after an audio interruption: re-anchor instead of bursting to catch up.
+  // (Not after a snap that rewound to a beat just gone: that catches up silently.)
+  if (nextT < ctx.currentTime - 0.05 && nextT >= skipUntil) {
+    nextT = ctx.currentTime + 0.06;
   }
   // The count-in plays the song's own click (accents, mutes, subdivisions) with the count
   // spoken over it, so the band hears the feel it's about to play even where the count skips beats.
+  while (sched.length && sched[0].t < ctx.currentTime - 1) sched.shift();
   while (nextT < ctx.currentTime + AHEAD) {
-    if (held && beat === 0 && sub === 0) landGlide();
+    if (held && held.landNext && sub === 0 && beat % pulseLamps(held) === 0) landGlide();
     const p = P();
+    const live = nextT >= skipUntil;
     if (sub === 0) {
+      if (beat % pulseLamps(p) === 0) { pulseLog.push(nextT); if (pulseLog.length > 8) pulseLog.shift(); }
       const acc = p.accents[beat] ?? 1;
-      if (acc > 0) clickAt(nextT, acc);
+      if (acc > 0 && live) clickAt(nextT, acc);
       if (phase === "count") {
-        const sparse = state.countIn === 2 && countPos < state.beats;   // "1... 2... 1 2 3 4"
-        const step = (state.dotted && isCompound()) || sparse ? countStep() : 1;   // dotted: count the pulses
+        const sparse = p.countIn === 2 && countPos < p.beats;   // "1... 2... 1 2 3 4"
+        const step = (p.dotted && isCompound(p)) || sparse ? countStep(p) : 1;   // dotted: count the pulses
         const n = Math.floor(beat / step) + 1;                            // shown until the next count
-        if (beat % step === 0) speakAt(nextT, n, beat === 0, lampDur() * step);
+        if (beat % step === 0 && live) speakAt(nextT, n, beat === 0, lampDur() * step);
         queueLamp({ t: nextT, b: beat, count: n });
       } else queueLamp({ t: nextT, b: beat });
-    } else if (p.subdiv > 1) {
+    } else if (p.subdiv > 1 && live) {
       clickAt(nextT, 0);
     }
     nextT += lampDur() / p.subdiv;
@@ -967,8 +1028,8 @@ function newBus() {
 }
 
 function resetTake(lead) {                    // start from the top: count-in if the song has one
-  held = null; glide = null;
-  beat = 0; sub = 0; visQ.length = 0;
+  held = null; glide = null; skipUntil = 0;
+  beat = 0; sub = 0; visQ.length = 0; sched.length = 0; pulseLog.length = 0;
   countTotal = state.countIn * state.beats;
   countPos = 0;
   phase = countTotal > 0 ? "count" : "run";
@@ -1838,16 +1899,27 @@ function updateNextBtn() {
   else { b.disabled = true; t.textContent = "End of set"; }
 }
 
-async function nextSongAndGo() {
+// `tp`: when the tap happened, on the audio clock (tapTime). Playing: glide into the
+// next song from the beat nearest the tap. Stopped: start it with its count-in.
+async function nextSongAndGo(tp) {
   const ix = state.songIx + 1;
   if (!state.set || !state.set.songs[ix]) { toast("End of set"); return; }
-  // Playing a song (not its count-in): glide into the next one on the beat. Otherwise
-  // (stopped, or mid-count) start it fresh with its count-in.
-  const glideIn = state.playing && phase === "run";
-  if (glideIn && !held) held = { bpm: state.bpm, beats: state.beats, denom: state.denom, dotted: state.dotted,
-    subdiv: state.subdiv, accents: state.accents.slice(), weak: state.weak };
-  loadSong(ix, { glide: glideIn });          // a second NEXT before the bar line just retargets
-  if (!state.playing) await start();
+  if (state.playing) { snapGlide(ix, typeof tp === "number" ? tp : tapTime()); return; }
+  loadSong(ix);
+  await start();
+}
+// While playing, NEXT acts on the touch itself, not on lift-off, so the tap lands where the
+// finger did. Stopped, it waits for the click: iOS only starts audio from one.
+let nextByPointer = false;
+function onNextDown(e) {
+  nextByPointer = false;                     // fresh touch: forget one whose click never came (NEXT went disabled)
+  if (!state.playing || e.button !== 0 || !e.isPrimary) return;
+  nextByPointer = true;
+  nextSongAndGo(tapTime(e));
+}
+function onNextClick(e) {
+  if (nextByPointer) { nextByPointer = false; return; }   // already handled on the touch
+  nextSongAndGo(state.playing ? tapTime(e) : undefined);
 }
 
 function updateSetPill() {
@@ -2016,7 +2088,9 @@ function updateCountChip() {
 function wire() {
   $("#playBtn").addEventListener("click", toggle);
   $("#updateBar").addEventListener("click", () => { persistSettings(); location.reload(); });
-  $("#nextBtn").addEventListener("click", nextSongAndGo);
+  $("#nextBtn").addEventListener("pointerdown", onNextDown);
+  $("#nextBtn").addEventListener("click", onNextClick);
+  $("#nextBtn").addEventListener("pointercancel", () => { nextByPointer = false; });   // no click will follow
   const onRotate = () => {
     updateCarouselActive();
     if (state.songIx >= 0) scrollToCard(state.songIx, false);
