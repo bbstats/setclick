@@ -18,6 +18,8 @@ async function spyClicks(page) {
     window.__clicks = [];
     const real = clickAt;
     window.clickAt = (t, kind) => { __clicks.push({ t, kind }); real(t, kind); };
+    const cancel = cancelFrom;                  // a NEXT snap takes back clicks not yet played
+    window.cancelFrom = (t) => { __clicks = __clicks.filter((c) => c.t < t - 0.001); cancel(t); };
   });
 }
 const clicks = (page) => page.evaluate(() => __clicks);
