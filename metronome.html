@@ -670,11 +670,12 @@ const store = {
 let ctx = null, master = null, sides = null, bus = null, clickBus = null, voiceBus = null, silentEl = null;
 let timer = null, nextT = 0, beat = 0, sub = 0;
 let phase = "run", countPos = 0, countTotal = 0;
-// NEXT while playing snaps the new song's count-in to the beat nearest the tap.
-// Already scheduled (or just gone): the count's "1" goes there, and if it has already
-// sounded the count carries on from "2". Not yet scheduled: the old song keeps sounding
-// from `held` (a copy of its settings) until that beat. `glide` then bends the count's
-// tempo from the old BPM to the new one across the first count bar.
+// NEXT while playing starts the new song's count-in on the next beat after the tap, or,
+// if the tap came within the first quarter of a beat (a touch a hair late), on the beat
+// just gone, which then was the "1": the count carries on from "2". A "1" already
+// scheduled replaces the old click there; one not yet scheduled has the old song keep
+// sounding from `held` (a copy of its settings) until it. `glide` then bends the count's
+// tempo from the old BPM to the new one.
 let held = null, glide = null;
 const P = () => held || state;                // the song the scheduler is playing right now
 let skipUntil = 0;                            // events before this are counted but not sounded
@@ -867,14 +868,20 @@ function isCompound(p = state) { return p.denom === 8 && p.beats % 3 === 0; }
 function beatDur(p = P()) {                    // seconds per lamp (eighth note in x/8)
   return 60 / p.bpm / (p.dotted && isCompound(p) ? 3 : 1);
 }
-const ease = (f) => f * f * (3 - 2 * f);       // smoothstep: leaves the old tempo and lands on the new gently
-// Seconds from this lamp to the next. During a glide the count's tempo moves from the
-// old song's BPM to the new one's, reaching it on the last gap of the first count bar,
-// so "four" to the song's "one" is already the new tempo (and a 2-bar count's second bar is steady).
+// Glide shape, "settle early": the biggest change comes first, then it eases into the new
+// tempo and arrives one counted beat before the end of the first count bar ("3" in 4/4),
+// so the band hears "3, 4, 1" at the true tempo to lock in. Steps are ratios of tempo, as
+// the ear hears it, so slowing down and speeding up feel alike. A 2-bar count's second bar is steady.
+const settle = (x) => 1 - (1 - x) * (1 - x);
+function glideBpm(from, to, gap, p) {         // tempo of count gap `gap` (1 = from "1" to the next lamp)
+  const lamps = pulseLamps(p);
+  const span = Math.max(1, p.beats / lamps - 1) * lamps;   // lamp gaps until the new tempo
+  return from * Math.pow(to / from, settle(Math.min(1, gap / span)));
+}
 function curBpm() {                           // tempo right now, mid-glide included (in BPM of the song's pulse)
   const p = P();
   if (!glide || phase !== "count") return p.bpm;
-  return glide.from + (p.bpm - glide.from) * ease(Math.min(1, (countPos + 1) / p.beats));
+  return glideBpm(glide.from, p.bpm, countPos + 1, p);
 }
 function lampDur() { return beatDur() * P().bpm / curBpm(); }
 const pulseLamps = (p) => p.dotted && isCompound(p) ? 3 : 1;   // lamps per counted beat
@@ -916,7 +923,8 @@ function tapTime(e) {
   return Math.abs(t - now) < 1 ? t : now;     // a bogus clock mapping must never send the count astray
 }
 
-// Snap the next song's count to the beat nearest `tp` (see `held` above).
+// Start the next song's count from the tap at `tp` (see `held` above).
+const GRACE = 0.25;                            // of a beat: a tap this soon after a beat makes it the "1"
 function snapGlide(ix, tp) {
   const pending = !!held;
   if (!held) held = { bpm: state.bpm, beats: state.beats, denom: state.denom, dotted: state.dotted,
@@ -924,9 +932,11 @@ function snapGlide(ix, tp) {
   loadSong(ix, { glide: true });
   if (pending) return;                         // a second NEXT before that beat just retargets
   const last = pulseLog[pulseLog.length - 1];
-  const est = last === undefined ? nextT : last + lampDur() * pulseLamps(held);   // next beat, not yet scheduled
-  let best = est;
-  for (const t of pulseLog) if (Math.abs(t - tp) < Math.abs(best - tp)) best = t;
+  const onBeat = last === undefined || (sub === 0 && beat % pulseLamps(held) === 0);   // nextT is the next beat
+  const est = onBeat ? nextT : last + lampDur() * pulseLamps(held);   // next beat, not yet scheduled
+  let prev, next = est;                        // the beats either side of the tap
+  for (const t of pulseLog) { if (t <= tp) prev = t; else if (t < next) next = t; }
+  const best = prev !== undefined && tp - prev <= GRACE * (next - prev) ? prev : next;
   if (best === est) { held.landNext = true; return; }   // the old song plays on to it
   const cut = Math.max(best, ctx.currentTime + 0.01);   // what has started can't be taken back
   cancelFrom(cut);
